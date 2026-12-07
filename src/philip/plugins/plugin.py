@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -13,6 +14,7 @@ from bub.envelope import content_of, field_of
 from bub.framework import BubFramework
 from bub.hooks import hookimpl
 from bub.turn import TurnState
+from loguru import logger
 
 if TYPE_CHECKING:
     from bub.core.tools import Tool
@@ -26,6 +28,19 @@ name``. The name is unknown and unrecoverable, so the call keeps its identity
 and result but gets a name the provider accepts.
 """
 
+TOOL_RESULT_CHAR_LIMIT = int(os.environ.get("BUB_TOOL_RESULT_CHAR_LIMIT", "8000"))
+"""Maximum characters of any single tool result replayed to the model.
+
+Tool results are replayed verbatim from the tape on every turn. One oversized
+result — a binary blob captured in an error detail, a full page dump — inflates
+the prompt past the provider's context limit, and the provider then rejects the
+whole request with a generic HTTP 400. Capping each result keeps a single bad
+turn from poisoning the session's history for good.
+"""
+
+TRUNCATION_NOTE = "\n...[truncated {dropped} characters]"
+"""Appended to a capped tool result so the model can tell it is incomplete."""
+
 
 def _sanitize_message(message: republic.Message) -> republic.Message:
     calls = tuple(
@@ -38,6 +53,24 @@ def _sanitize_message(message: republic.Message) -> republic.Message:
     if calls == message.tool_calls and tool_call is message.tool_call:
         return message
     return replace(message, tool_calls=calls, tool_call=tool_call)
+
+
+def _cap_tool_result(message: republic.Message) -> republic.Message:
+    """Truncate an oversized tool result so it cannot blow the context limit."""
+    if message.role != "tool" or TOOL_RESULT_CHAR_LIMIT <= 0:
+        return message
+    parts = message.parts
+    if not parts or not all(isinstance(part, republic.Text) for part in parts):
+        return message
+    text = message.text
+    if len(text) <= TOOL_RESULT_CHAR_LIMIT:
+        return message
+    kept = text[:TOOL_RESULT_CHAR_LIMIT]
+    note = TRUNCATION_NOTE.format(dropped=len(text) - len(kept))
+    logger.warning(
+        "philip.tool_result_truncated chars={} kept={}", len(text), len(kept)
+    )
+    return replace(message, parts=(republic.Text(kept + note),))
 
 
 class PhilipPlugin:
@@ -70,12 +103,18 @@ class PhilipPlugin:
     def before_llm_call(
         self, request: LLMCallRequest, state: TurnState
     ) -> LLMCallRequest | None:
-        """Repair history entries that providers reject as malformed tool calls."""
+        """Repair history entries that providers reject, and cap oversized results.
+
+        Both repairs address provider rejections that surface as an opaque
+        HTTP 400: malformed tool calls and tool results too large for the
+        context window. A provider error here loses the whole turn, so the
+        history is repaired rather than the request being allowed to fail.
+        """
         messages = list(request.messages)
-        sanitized = [_sanitize_message(message) for message in messages]
-        if all(new is old for new, old in zip(sanitized, messages, strict=True)):
+        repaired = [_cap_tool_result(_sanitize_message(m)) for m in messages]
+        if all(new is old for new, old in zip(repaired, messages, strict=True)):
             return None
-        return replace(request, messages=sanitized)
+        return replace(request, messages=repaired)
 
     @hookimpl
     async def load_state(self, message: Any, session_id: str) -> TurnState:
