@@ -11,7 +11,11 @@ from bub.core.events import LLMCallRequest
 from bub.hooks.agent import AgentPlugins
 from bub.turn import TurnState
 
-from philip.plugins.plugin import INVALID_TOOL_NAME, PhilipPlugin
+from philip.plugins.plugin import (
+    INVALID_TOOL_NAME,
+    TOOL_RESULT_CHAR_LIMIT,
+    PhilipPlugin,
+)
 
 
 def test_philip_registers_bub_plugin_entry_point():
@@ -208,3 +212,82 @@ def test_before_llm_call_leaves_clean_history_untouched():
     )
 
     assert plugin.before_llm_call(request, {}) is None
+
+
+# ---------------------------------------------------------------------------
+# before_llm_call: oversized tool results must not blow the context limit
+# ---------------------------------------------------------------------------
+
+
+def _tool_message(text: str) -> republic.Message:
+    return republic.Message(
+        "tool",
+        parts=(republic.Text(text),),
+        tool_call=republic.ToolCall("call_1", "web_fetch", "{}"),
+    )
+
+
+def test_before_llm_call_truncates_oversized_tool_result():
+    """A single oversized tool result must be capped, not sent verbatim."""
+    plugin = PhilipPlugin(framework=None)  # type: ignore[arg-type]
+    huge = "x" * (TOOL_RESULT_CHAR_LIMIT + 5_000)
+    request = LLMCallRequest(
+        run_id="run-1",
+        model="openai:test",
+        messages=[_tool_message(huge)],
+    )
+
+    updated = plugin.before_llm_call(request, {})
+
+    assert updated is not None
+    text = updated.messages[0].text
+    assert len(text) < len(huge)
+    assert text.startswith("x" * TOOL_RESULT_CHAR_LIMIT)
+    assert "truncated 5000 characters" in text
+    assert updated.messages[0].tool_call is not None
+    assert updated.messages[0].tool_call.id == "call_1"
+
+
+def test_before_llm_call_keeps_small_tool_result():
+    plugin = PhilipPlugin(framework=None)  # type: ignore[arg-type]
+    request = LLMCallRequest(
+        run_id="run-1",
+        model="openai:test",
+        messages=[_tool_message("small result")],
+    )
+
+    assert plugin.before_llm_call(request, {}) is None
+
+
+def test_before_llm_call_leaves_user_messages_untruncated():
+    """Only tool results are capped; user and assistant text is untouched."""
+    plugin = PhilipPlugin(framework=None)  # type: ignore[arg-type]
+    long_user_text = "y" * (TOOL_RESULT_CHAR_LIMIT + 5_000)
+    request = LLMCallRequest(
+        run_id="run-1",
+        model="openai:test",
+        messages=[republic.Message("user", parts=(republic.Text(long_user_text),))],
+    )
+
+    assert plugin.before_llm_call(request, {}) is None
+
+
+def test_before_llm_call_repairs_empty_name_and_truncates_together():
+    """Both repairs apply in one pass — either alone still fails the request."""
+    plugin = PhilipPlugin(framework=None)  # type: ignore[arg-type]
+    phantom = republic.ToolCall("call_1", "", "{}")
+    huge = "z" * (TOOL_RESULT_CHAR_LIMIT + 1_000)
+    request = LLMCallRequest(
+        run_id="run-1",
+        model="openai:test",
+        messages=[
+            republic.Message("assistant", tool_calls=(phantom,)),
+            _tool_message(huge),
+        ],
+    )
+
+    updated = plugin.before_llm_call(request, {})
+
+    assert updated is not None
+    assert updated.messages[0].tool_calls[0].name == INVALID_TOOL_NAME
+    assert "truncated 1000 characters" in updated.messages[1].text
